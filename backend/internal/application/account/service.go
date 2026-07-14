@@ -47,9 +47,11 @@ const (
 	webQuotaRefreshTimeout                    = 30 * time.Second
 	maxCredentialExportAccounts               = 10000
 	maxCredentialImportAccounts               = 10000
-	credentialImportChunkSize                 = 200 // 对齐 pool 批写思路：加大落库分块
-	maxBuildConversionAccounts                = 5000 // 分批/一步导入场景放宽；仍可由调用方切片
-	ssoToBuildConvertChunk                    = 24   // 对齐 pool SSO chunk
+	credentialImportChunkSize                 = 500 // 纯 JSON 导入加大批写
+	maxBuildConversionAccounts                = 5000
+	ssoToBuildConvertChunk                    = 32  // 换票分块；限流时会自动缩小
+	ssoToBuildWriteBatch                      = 64  // 换票成功后的落库缓冲
+	minPlausibleSSOTokenLen                   = 20
 )
 
 type webQuotaRefreshState struct {
@@ -719,7 +721,7 @@ func (s *Service) persistImportedSeeds(ctx context.Context, seeds []provider.Cre
 }
 
 // ImportSSOToBuildDocumentsWithProgress 解析 Web SSO 文本/JSON，经 Device Flow 一步落成 Build OAuth 账号。
-// 对齐 pool：分块换票 → 立刻批写（流水线），单号失败记 Failures 并继续。
+// 导入级优化：坏 cookie 预过滤 → 分块换票 → 与落库重叠的流水线 → 429 自适应。
 func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, documents [][]byte, observer ImportedAccountObserver, progress BatchProgressObserver) (SSOToBuildImportResult, error) {
 	adapter, ok := s.providers.CredentialCodec(accountdomain.ProviderWeb)
 	if !ok {
@@ -736,6 +738,7 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 	seeds := make([]provider.CredentialSeed, 0)
 	seen := make(map[string]struct{})
 	parsedAccounts := 0
+	result := SSOToBuildImportResult{}
 	for index, document := range documents {
 		values, err := adapter.ParseImportedCredentials(document)
 		if err != nil {
@@ -752,20 +755,37 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 			if value.SourceKey != "" {
 				key := string(value.Provider) + "\x00" + value.SourceKey
 				if _, exists := seen[key]; exists {
+					result.Skipped++
 					continue
 				}
 				seen[key] = struct{}{}
+			}
+			// 预过滤明显无效 SSO，避免占用 Device Flow / egress 槽位。
+			if !isPlausibleSSOToken(value.AccessToken) {
+				result.Failed++
+				if len(result.Failures) < 200 {
+					result.Failures = append(result.Failures, SSOToBuildFailure{
+						Index:   result.Failed + result.Skipped + len(seeds),
+						Source:  value.SourceKey,
+						Message: "sso token failed precheck",
+					})
+				}
+				continue
 			}
 			seeds = append(seeds, value)
 		}
 	}
 	if len(seeds) == 0 {
+		if result.Failed > 0 || result.Skipped > 0 {
+			return result, nil
+		}
 		return SSOToBuildImportResult{}, fmt.Errorf("%w: 没有有效的 SSO 条目", ErrInvalidImport)
 	}
 
-	result := SSOToBuildImportResult{AccountIDs: make([]uint64, 0, len(seeds))}
+	result.AccountIDs = make([]uint64, 0, len(seeds))
+	totalWork := len(seeds) + result.Failed + result.Skipped
 	if progress != nil {
-		if err := progress(0, len(seeds)); err != nil {
+		if err := progress(result.Failed+result.Skipped, totalWork); err != nil {
 			return SSOToBuildImportResult{}, err
 		}
 	}
@@ -775,8 +795,15 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 		seed  provider.CredentialSeed
 		err   error
 	}
+	type convertChunkResult struct {
+		seeds        []provider.CredentialSeed
+		rateLimited  bool
+		failed       int
+		failures     []SSOToBuildFailure
+		runErr       error
+		summaryOK    int
+	}
 
-	// 自适应并发：遇 429/rate_limited 降 workers，连续成功再缓慢恢复。
 	workers := s.conversionPool.Limit()
 	if workers < 1 {
 		workers = 1
@@ -786,7 +813,7 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 	}
 	chunk := ssoToBuildConvertChunk
 	var progressMu sync.Mutex
-	completed := 0
+	completed := result.Failed + result.Skipped
 	rateHits := 0
 	successStreak := 0
 	reportProgress := func() {
@@ -796,23 +823,16 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 		progressMu.Lock()
 		n := completed
 		progressMu.Unlock()
-		_ = progress(n, len(seeds))
+		_ = progress(n, totalWork)
+	}
+	bumpProgress := func(n int) {
+		progressMu.Lock()
+		completed += n
+		progressMu.Unlock()
+		reportProgress()
 	}
 
-	for start := 0; start < len(seeds); {
-		if err := ctx.Err(); err != nil {
-			if result.Created+result.Updated > 0 {
-				return result, nil
-			}
-			return result, err
-		}
-		// 动态 chunk：限流时缩小批次
-		if rateHits > 0 && chunk > 8 {
-			chunk = max(8, chunk/2)
-		} else if rateHits == 0 && successStreak > 3 && chunk < ssoToBuildConvertChunk {
-			chunk = min(ssoToBuildConvertChunk, chunk+4)
-		}
-		end := min(start+chunk, len(seeds))
+	convertChunk := func(start, end int) convertChunkResult {
 		indices := make([]int, end-start)
 		for i := range indices {
 			indices[i] = start + i
@@ -838,21 +858,17 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 			}
 			return itemOutcome{index: index, seed: buildSeed}, nil
 		}, func(_ int, _ batch.Result[itemOutcome]) {
-			progressMu.Lock()
-			completed++
-			progressMu.Unlock()
-			reportProgress()
+			bumpProgress(1)
 		})
 		s.logBatchSummary("sso_to_build_convert", s.conversionPool, summary, runErr)
 
-		chunkSeeds := make([]provider.CredentialSeed, 0, len(indices))
-		chunkRateLimited := false
+		out := convertChunkResult{seeds: make([]provider.CredentialSeed, 0, len(indices)), runErr: runErr, summaryOK: summary.Succeeded}
 		for i, execution := range outcomes {
 			if !execution.Completed {
-				result.Failed++
+				out.failed++
 				idx := indices[i]
-				if len(result.Failures) < 200 {
-					result.Failures = append(result.Failures, SSOToBuildFailure{
+				if len(out.failures) < 200 {
+					out.failures = append(out.failures, SSOToBuildFailure{
 						Index: idx + 1, Source: seeds[idx].SourceKey, Message: "conversion canceled or incomplete",
 					})
 				}
@@ -864,16 +880,16 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 				item.err = execution.Err
 			}
 			if item.err != nil {
-				result.Failed++
+				out.failed++
 				src := "entry"
 				if item.index >= 0 && item.index < len(seeds) && seeds[item.index].SourceKey != "" {
 					src = seeds[item.index].SourceKey
 				}
 				if provider.IsRateLimited(item.err) {
-					chunkRateLimited = true
+					out.rateLimited = true
 				}
-				if len(result.Failures) < 200 {
-					result.Failures = append(result.Failures, SSOToBuildFailure{
+				if len(out.failures) < 200 {
+					out.failures = append(out.failures, SSOToBuildFailure{
 						Index: item.index + 1, Source: src, Message: item.err.Error(),
 					})
 				}
@@ -881,61 +897,174 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 				continue
 			}
 			if strings.TrimSpace(item.seed.AccessToken) == "" && strings.TrimSpace(item.seed.RefreshToken) == "" {
-				result.Failed++
+				out.failed++
 				continue
 			}
-			chunkSeeds = append(chunkSeeds, item.seed)
+			out.seeds = append(out.seeds, item.seed)
 		}
+		return out
+	}
 
-		// 流水线：本 chunk 换票成功的立刻落库，不等待全文件。
-		if len(chunkSeeds) > 0 {
-			persist, err := s.persistImportedSeeds(ctx, chunkSeeds, observer, nil)
+	flushSeeds := func(chunkSeeds []provider.CredentialSeed) error {
+		if len(chunkSeeds) == 0 {
+			return nil
+		}
+		// 按写缓冲切分，降低单事务体积，同时尽快落库。
+		for i := 0; i < len(chunkSeeds); i += ssoToBuildWriteBatch {
+			j := min(i+ssoToBuildWriteBatch, len(chunkSeeds))
+			persist, err := s.persistImportedSeeds(ctx, chunkSeeds[i:j], observer, nil)
 			if err != nil {
-				if result.Created+result.Updated > 0 {
-					s.logger.Error("sso_to_build_persist_partial_failed", "error", err, "chunk_start", start)
-					return result, nil
-				}
-				return result, err
+				return err
 			}
 			result.Created += persist.Created
 			result.Updated += persist.Updated
 			result.AccountIDs = append(result.AccountIDs, persist.AccountIDs...)
-			successStreak++
+		}
+		return nil
+	}
+
+	// 流水线：写上块的同时换下一块（单写串行，换票与写重叠）。
+	var (
+		pending      *convertChunkResult
+		pendingStart int
+	)
+	start := 0
+	for start < len(seeds) || pending != nil {
+		if err := ctx.Err(); err != nil {
+			if result.Created+result.Updated > 0 {
+				return result, nil
+			}
+			return result, err
+		}
+		if rateHits > 0 && chunk > 8 {
+			chunk = max(8, chunk/2)
+		} else if rateHits == 0 && successStreak > 3 && chunk < ssoToBuildConvertChunk {
+			chunk = min(ssoToBuildConvertChunk, chunk+4)
 		}
 
-		if chunkRateLimited {
-			rateHits++
-			successStreak = 0
-			if workers > 2 {
-				workers = max(2, workers/2)
+		// 先启动下一块换票（若还有）。
+		var next *convertChunkResult
+		var nextStart, nextEnd int
+		if start < len(seeds) {
+			nextStart = start
+			nextEnd = min(start+chunk, len(seeds))
+			// 若有 pending 要写，则并行换下一块。
+			if pending != nil {
+				done := make(chan convertChunkResult, 1)
+				go func(a, b int) { done <- convertChunk(a, b) }(nextStart, nextEnd)
+				if err := flushSeeds(pending.seeds); err != nil {
+					if result.Created+result.Updated > 0 {
+						s.logger.Error("sso_to_build_persist_partial_failed", "error", err, "chunk_start", pendingStart)
+						return result, nil
+					}
+					return result, err
+				}
+				if len(pending.seeds) > 0 {
+					successStreak++
+				}
+				result.Failed += pending.failed
+				if len(result.Failures) < 200 {
+					remain := 200 - len(result.Failures)
+					if remain > len(pending.failures) {
+						remain = len(pending.failures)
+					}
+					result.Failures = append(result.Failures, pending.failures[:remain]...)
+				}
+				if pending.rateLimited {
+					rateHits++
+					successStreak = 0
+					if workers > 2 {
+						workers = max(2, workers/2)
+					}
+					backoff := time.Duration(min(rateHits, 6)) * 500 * time.Millisecond
+					s.logger.Warn("sso_to_build_rate_limited", "workers", workers, "chunk", chunk, "backoff", backoff.String())
+					select {
+					case <-ctx.Done():
+					case <-time.After(backoff):
+					}
+				} else if rateHits > 0 {
+					rateHits = max(0, rateHits-1)
+					if successStreak >= 2 && workers < s.conversionPool.Limit() {
+						workers = min(s.conversionPool.Limit(), workers+1)
+					}
+				}
+				converted := <-done
+				pending = &converted
+				pendingStart = nextStart
+				start = nextEnd
+				if converted.runErr != nil && result.Created+result.Updated == 0 && len(converted.seeds) == 0 {
+					return result, converted.runErr
+				}
+				continue
 			}
-			// 短暂退避，降低连打 429
-			backoff := time.Duration(min(rateHits, 6)) * time.Second
-			s.logger.Warn("sso_to_build_rate_limited", "workers", workers, "chunk", chunk, "backoff", backoff.String())
-			select {
-			case <-ctx.Done():
-			case <-time.After(backoff):
+			// 无 pending：同步换第一块。
+			converted := convertChunk(nextStart, nextEnd)
+			next = &converted
+			start = nextEnd
+			if converted.runErr != nil && result.Created+result.Updated == 0 && len(converted.seeds) == 0 {
+				return result, converted.runErr
 			}
-		} else if rateHits > 0 {
-			rateHits = max(0, rateHits-1)
-			if successStreak >= 2 && workers < s.conversionPool.Limit() {
-				workers = min(s.conversionPool.Limit(), workers+1)
-			}
+			pending = next
+			pendingStart = nextStart
+			continue
 		}
 
-		if runErr != nil && result.Created+result.Updated == 0 && len(chunkSeeds) == 0 {
-			return result, runErr
+		// 仅剩 pending：落库收尾。
+		if pending != nil {
+			if err := flushSeeds(pending.seeds); err != nil {
+				if result.Created+result.Updated > 0 {
+					s.logger.Error("sso_to_build_persist_partial_failed", "error", err, "chunk_start", pendingStart)
+					return result, nil
+				}
+				return result, err
+			}
+			result.Failed += pending.failed
+			if len(result.Failures) < 200 {
+				remain := 200 - len(result.Failures)
+				if remain > len(pending.failures) {
+					remain = len(pending.failures)
+				}
+				result.Failures = append(result.Failures, pending.failures[:remain]...)
+			}
+			pending = nil
 		}
-		start = end
 	}
 
 	if result.Created+result.Updated == 0 {
-		if result.Failed > 0 {
+		if result.Failed > 0 || result.Skipped > 0 {
 			return result, nil
 		}
 		return result, fmt.Errorf("%w: 没有成功转换的账号", ErrInvalidImport)
 	}
 	return result, nil
+}
+
+// isPlausibleSSOToken 在进 Device Flow 前挡住明显垃圾值，省 egress/上游 RTT。
+func isPlausibleSSOToken(raw string) bool {
+	token := strings.TrimSpace(raw)
+	if token == "" {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(token), "sso=") {
+		token = strings.TrimSpace(token[len("sso="):])
+	}
+	if i := strings.IndexByte(token, ';'); i >= 0 {
+		token = strings.TrimSpace(token[:i])
+	}
+	if len(token) < minPlausibleSSOTokenLen {
+		return false
+	}
+	// 拒绝空白/控制字符与占位符。
+	for _, r := range token {
+		if r <= 0x1f || r == 0x7f || r == ' ' || r == '\t' {
+			return false
+		}
+	}
+	lower := strings.ToLower(token)
+	if lower == "null" || lower == "undefined" || lower == "none" || lower == "nil" || lower == "sso" {
+		return false
+	}
+	return true
 }
 
 // ConvertWebAccountsToBuild 使用 Web SSO 自动完成 xAI Device Flow，并建立唯一的 Web/Build 账号关联。

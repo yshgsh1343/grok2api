@@ -378,9 +378,15 @@ func (r *AccountRepository) UpsertManyByIdentity(ctx context.Context, values []a
 	}
 	results := make([]repository.AccountUpsertResult, len(values))
 	err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		rows := make([]accountModel, len(values))
 		identityKeys := make([]string, 0, len(values))
-		for _, value := range values {
-			identityKeys = append(identityKeys, fromAccountDomain(value).IdentityKey)
+		seenKey := make(map[string]struct{}, len(values))
+		for i, value := range values {
+			rows[i] = fromAccountDomain(value)
+			if _, ok := seenKey[rows[i].IdentityKey]; !ok {
+				seenKey[rows[i].IdentityKey] = struct{}{}
+				identityKeys = append(identityKeys, rows[i].IdentityKey)
+			}
 		}
 		var existingRows []accountModel
 		if err := tx.Where("identity_key IN ?", identityKeys).Find(&existingRows).Error; err != nil {
@@ -390,19 +396,132 @@ func (r *AccountRepository) UpsertManyByIdentity(ctx context.Context, values []a
 		for _, row := range existingRows {
 			existingByIdentity[row.IdentityKey] = row
 		}
+
+		type pendingCreate struct {
+			indices []int
+			row     accountModel
+			value   account.Credential
+		}
+		// 同一批内重复 identity：后者覆盖前者，结果按序返回（首条 Created，后续同 ID 非 Created）。
+		createOrder := make([]string, 0, len(values))
+		createsByIdentity := make(map[string]*pendingCreate, len(values))
+		now := time.Now().UTC()
+
 		for index, value := range values {
-			identityKey := fromAccountDomain(value).IdentityKey
-			existing, found := existingByIdentity[identityKey]
-			var current *accountModel
-			if found {
-				current = &existing
+			row := rows[index]
+			if existing, found := existingByIdentity[row.IdentityKey]; found {
+				updates := map[string]any{
+					"name":        row.Name,
+					"email":       row.Email,
+					"user_id":     row.UserID,
+					"team_id":     row.TeamID,
+					"source_key":  row.SourceKey,
+					"auth_status": firstNonEmptyLocal(row.AuthStatus, existing.AuthStatus, string(account.AuthStatusActive)),
+					"updated_at":  now,
+				}
+				if err := tx.Model(&accountModel{}).Where("id = ?", existing.ID).Updates(updates).Error; err != nil {
+					return err
+				}
+				value.ID = existing.ID
+				if err := saveAccountRelations(tx, value, existing.ID); err != nil {
+					return err
+				}
+				results[index] = repository.AccountUpsertResult{ID: existing.ID, Created: false}
+				// 保留最新行快照，供同批后续重复 identity 命中。
+				existing.Name, existing.Email, existing.UserID, existing.TeamID = row.Name, row.Email, row.UserID, row.TeamID
+				existing.SourceKey, existing.UpdatedAt = row.SourceKey, now
+				existingByIdentity[row.IdentityKey] = existing
+				continue
 			}
-			result, stored, err := upsertKnownAccountByIdentity(tx, value, current)
-			if err != nil {
+			if pending, ok := createsByIdentity[row.IdentityKey]; ok {
+				// 同批重复：覆盖待新建内容，追加结果下标。
+				if row.AuthStatus == "" {
+					row.AuthStatus = string(account.AuthStatusActive)
+				}
+				if row.Priority == 0 {
+					row.Priority = account.DefaultPriority
+				}
+				if row.MaxConcurrent == 0 {
+					row.MaxConcurrent = account.DefaultMaxConcurrent
+				}
+				row.Enabled = true
+				row.CreatedAt = now
+				row.UpdatedAt = now
+				pending.row = row
+				pending.value = value
+				pending.indices = append(pending.indices, index)
+				continue
+			}
+			if row.AuthStatus == "" {
+				row.AuthStatus = string(account.AuthStatusActive)
+			}
+			if row.Priority == 0 {
+				row.Priority = account.DefaultPriority
+			}
+			if row.MaxConcurrent == 0 {
+				row.MaxConcurrent = account.DefaultMaxConcurrent
+			}
+			row.Enabled = true
+			row.CreatedAt = now
+			row.UpdatedAt = now
+			pending := &pendingCreate{indices: []int{index}, row: row, value: value}
+			createsByIdentity[row.IdentityKey] = pending
+			createOrder = append(createOrder, row.IdentityKey)
+		}
+
+		if len(createOrder) == 0 {
+			return nil
+		}
+		createRows := make([]accountModel, len(createOrder))
+		for i, key := range createOrder {
+			createRows[i] = createsByIdentity[key].row
+		}
+		if err := tx.CreateInBatches(createRows, 100).Error; err != nil {
+			// 批创建失败时回退逐条，兼容驱动差异。
+			for _, key := range createOrder {
+				pending := createsByIdentity[key]
+				result, stored, err := upsertKnownAccountByIdentity(tx, pending.value, nil)
+				if err != nil {
+					return err
+				}
+				for i, idx := range pending.indices {
+					item := result
+					if i > 0 {
+						item.Created = false
+					}
+					results[idx] = item
+				}
+				existingByIdentity[stored.IdentityKey] = stored
+			}
+			return nil
+		}
+		for i, key := range createOrder {
+			pending := createsByIdentity[key]
+			id := createRows[i].ID
+			if id == 0 {
+				result, stored, err := upsertKnownAccountByIdentity(tx, pending.value, nil)
+				if err != nil {
+					return err
+				}
+				for j, idx := range pending.indices {
+					item := result
+					if j > 0 {
+						item.Created = false
+					}
+					results[idx] = item
+				}
+				existingByIdentity[stored.IdentityKey] = stored
+				continue
+			}
+			pending.value.ID = id
+			if err := saveAccountRelations(tx, pending.value, id); err != nil {
 				return err
 			}
-			results[index] = result
-			existingByIdentity[stored.IdentityKey] = stored
+			for j, idx := range pending.indices {
+				results[idx] = repository.AccountUpsertResult{ID: id, Created: j == 0}
+			}
+			createRows[i].ID = id
+			existingByIdentity[key] = createRows[i]
 		}
 		return nil
 	})
@@ -410,6 +529,15 @@ func (r *AccountRepository) UpsertManyByIdentity(ctx context.Context, values []a
 		return nil, mapError(err)
 	}
 	return results, nil
+}
+
+func firstNonEmptyLocal(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func upsertAccountByIdentity(tx *gorm.DB, value account.Credential) (repository.AccountUpsertResult, error) {

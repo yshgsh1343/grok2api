@@ -57,7 +57,7 @@ func (a *Adapter) ConvertToBuild(ctx context.Context, credential accountdomain.C
 // 供「SSO→Build 一步导入」使用，避免先落 Web 账号再二次转换。
 func (a *Adapter) ConvertSSOTokenToBuild(ctx context.Context, ssoToken string, meta accountdomain.Credential) (provider.CredentialSeed, error) {
 	token := normalizeSSOToken(ssoToken)
-	if token == "" {
+	if token == "" || len(token) < 20 {
 		return provider.CredentialSeed{}, provider.ErrUnauthorized
 	}
 	sourceKey := strings.TrimSpace(meta.SourceKey)
@@ -70,7 +70,8 @@ func (a *Adapter) ConvertSSOTokenToBuild(ctx context.Context, ssoToken string, m
 		return provider.CredentialSeed{}, err
 	}
 	defer lease.Release()
-	requestCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	// 导入热路径：单号超时收紧到 60s，避免坏号长时间占 worker。
+	requestCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	flow := &ssoBuildFlow{
 		client: lease, userAgent: lease.UserAgent,
@@ -192,9 +193,8 @@ func (f *ssoBuildFlow) pollToken(ctx context.Context, deviceCode string, interva
 	if interval < time.Second {
 		interval = time.Second
 	}
-	deadline := time.Now().Add(min(expiresIn, 75*time.Second))
-	// 首次立即轮询（对齐 pool LocalConverter）：verify/approve 后 token 往往已就绪，
-	// 先 sleep 一轮 interval 会给每号白加数秒延迟。
+	// 导入热路径：token 轮询总窗收紧到 45s；首次立即请求。
+	deadline := time.Now().Add(min(expiresIn, 45*time.Second))
 	first := true
 	for time.Now().Before(deadline) {
 		if err := ctx.Err(); err != nil {
