@@ -100,7 +100,7 @@ func (f *ssoBuildFlow) convert(ctx context.Context, credential accountdomain.Cre
 		return provider.CredentialSeed{}, provider.ErrUnauthorized
 	}
 	if status < 200 || status >= 400 {
-		return provider.CredentialSeed{}, fmt.Errorf("校验 Grok Web SSO 失败: %w", conversionHTTPError{status: status})
+		return provider.CredentialSeed{}, wrapConversionHTTP(status, "校验 Grok Web SSO 失败")
 	}
 
 	form := url.Values{"client_id": {ssoBuildClientID}, "scope": {ssoBuildScope}}
@@ -109,7 +109,7 @@ func (f *ssoBuildFlow) convert(ctx context.Context, credential accountdomain.Cre
 		return provider.CredentialSeed{}, err
 	}
 	if status < 200 || status >= 300 {
-		return provider.CredentialSeed{}, fmt.Errorf("xAI Device Flow 启动失败: %w", conversionHTTPError{status: status})
+		return provider.CredentialSeed{}, wrapConversionHTTP(status, "xAI Device Flow 启动失败")
 	}
 	var device struct {
 		DeviceCode              string `json:"device_code"`
@@ -136,14 +136,14 @@ func (f *ssoBuildFlow) convert(ctx context.Context, credential accountdomain.Cre
 		return provider.CredentialSeed{}, err
 	}
 	if status < 200 || status >= 400 {
-		return provider.CredentialSeed{}, fmt.Errorf("打开 Device Flow 验证页失败: %w", conversionHTTPError{status: status})
+		return provider.CredentialSeed{}, wrapConversionHTTP(status, "打开 Device Flow 验证页失败")
 	}
 	status, finalURL, _, err = f.do(ctx, http.MethodPost, ssoVerifyURL, url.Values{"user_code": {device.UserCode}})
 	if err != nil {
 		return provider.CredentialSeed{}, err
 	}
 	if status < 200 || status >= 400 {
-		return provider.CredentialSeed{}, fmt.Errorf("SSO 自动验证 Device Flow 失败: %w", conversionHTTPError{status: status})
+		return provider.CredentialSeed{}, wrapConversionHTTP(status, "SSO 自动验证 Device Flow 失败")
 	}
 	if !strings.Contains(finalURL, "consent") {
 		return provider.CredentialSeed{}, fmt.Errorf("SSO 自动验证 Device Flow 失败")
@@ -155,7 +155,7 @@ func (f *ssoBuildFlow) convert(ctx context.Context, credential accountdomain.Cre
 		return provider.CredentialSeed{}, err
 	}
 	if status < 200 || status >= 400 {
-		return provider.CredentialSeed{}, fmt.Errorf("SSO 自动批准 Device Flow 失败: %w", conversionHTTPError{status: status})
+		return provider.CredentialSeed{}, wrapConversionHTTP(status, "SSO 自动批准 Device Flow 失败")
 	}
 	if !strings.Contains(finalURL, "done") {
 		return provider.CredentialSeed{}, fmt.Errorf("SSO 自动批准 Device Flow 失败")
@@ -242,6 +242,9 @@ func (f *ssoBuildFlow) pollToken(ctx context.Context, deviceCode string, interva
 		case "access_denied", "expired_token":
 			return ssoBuildToken{}, provider.ErrAuthorizationDenied
 		default:
+			if status == http.StatusTooManyRequests {
+				return ssoBuildToken{}, wrapConversionHTTP(status, "xAI OAuth Token 失败")
+			}
 			if status >= 400 {
 				return ssoBuildToken{}, fmt.Errorf("xAI OAuth Token 失败 (%s): %w", firstValue(payload.ErrorDescription, payload.Error), conversionHTTPError{status: status})
 			}
@@ -401,7 +404,19 @@ func conversionStatus(err error) int {
 	if errors.Is(err, provider.ErrUnauthorized) {
 		return http.StatusUnauthorized
 	}
+	if errors.Is(err, provider.ErrRateLimited) {
+		return http.StatusTooManyRequests
+	}
 	return 0
+}
+
+// wrapConversionHTTP 把 429 等状态提升为可识别的限流错误，供导入侧自适应降并发。
+func wrapConversionHTTP(status int, action string) error {
+	base := conversionHTTPError{status: status}
+	if status == http.StatusTooManyRequests {
+		return fmt.Errorf("%s: %w", action, errors.Join(provider.ErrRateLimited, base))
+	}
+	return fmt.Errorf("%s: %w", action, base)
 }
 
 var _ provider.BuildCredentialConverter = (*Adapter)(nil)

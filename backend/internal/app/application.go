@@ -7,11 +7,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	accountapp "github.com/chenyme/grok2api/backend/internal/application/account"
 	accountsyncapp "github.com/chenyme/grok2api/backend/internal/application/accountsync"
+	"github.com/chenyme/grok2api/backend/internal/application/importjob"
 	"github.com/chenyme/grok2api/backend/internal/application/adminauth"
 	auditapp "github.com/chenyme/grok2api/backend/internal/application/audit"
 	clientkeyapp "github.com/chenyme/grok2api/backend/internal/application/clientkey"
@@ -59,6 +62,7 @@ type Application struct {
 	providers     *provider.Registry
 	web           *webprovider.Adapter
 	startup       *startupState
+	importJobs    *importjob.Manager
 }
 
 // New 完成数据库、Provider、应用服务和 HTTP 路由装配。
@@ -260,14 +264,55 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 	readiness := func(readyCtx context.Context) httpserver.ReadinessSnapshot {
 		return readinessSnapshot(readyCtx, startup, runtimeHealth, modelRepo, accountRepo, providers)
 	}
-	router := httpserver.New(httpserver.Dependencies{Logger: logger, RequestTimeout: cfg.Server.RequestTimeout.Value(), MaxBodyBytes: cfg.Server.MaxBodyBytes, SecureCookies: cfg.Auth.SecureCookies, SwaggerEnabled: cfg.Server.SwaggerEnabled, PublicAPIBaseURL: cfg.Frontend.PublicAPIBaseURL, FrontendStaticPath: cfg.Frontend.StaticPath, Readiness: readiness, TrafficReady: startup.acceptsTraffic, AdminAuth: adminService, Accounts: accountService, AccountSync: accountSyncService, Models: modelService, ClientKeys: clientKeyService, Audits: auditService, Dashboard: dashboardService, Gateway: gatewayService, Media: mediaService, Settings: settingsService, Egress: egressService})
+	dataDir := "./data"
+	if cfg.Database.Driver == "sqlite" && strings.TrimSpace(cfg.Database.SQLite.Path) != "" {
+		dataDir = filepath.Dir(cfg.Database.SQLite.Path)
+		if dataDir == "." || dataDir == "" {
+			dataDir = "./data"
+		}
+	}
+	importJobs, err := importjob.New(dataDir, accountService, &asyncSyncEnqueuer{sync: accountSyncService, log: logger}, importjob.Options{
+		MaxConcurrentJobs: 2,
+		MaxUploadBytes:    30 << 20,
+		JobTimeout:        2 * time.Hour,
+	})
+	if err != nil {
+		if runtimeStore != nil {
+			_ = runtimeStore.Close()
+		}
+		database.Close()
+		return nil, fmt.Errorf("初始化导入任务: %w", err)
+	}
+	router := httpserver.New(httpserver.Dependencies{Logger: logger, RequestTimeout: cfg.Server.RequestTimeout.Value(), MaxBodyBytes: cfg.Server.MaxBodyBytes, SecureCookies: cfg.Auth.SecureCookies, SwaggerEnabled: cfg.Server.SwaggerEnabled, PublicAPIBaseURL: cfg.Frontend.PublicAPIBaseURL, FrontendStaticPath: cfg.Frontend.StaticPath, Readiness: readiness, TrafficReady: startup.acceptsTraffic, AdminAuth: adminService, Accounts: accountService, AccountSync: accountSyncService, ImportJobs: importJobs, Models: modelService, ClientKeys: clientKeyService, Audits: auditService, Dashboard: dashboardService, Gateway: gatewayService, Media: mediaService, Settings: settingsService, Egress: egressService})
 	server := &http.Server{Addr: cfg.Server.Listen, Handler: router, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: cfg.Server.ReadTimeout.Value(), IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
 	return &Application{
 		logger: logger, database: database, server: server,
 		audits: auditService, responses: responseRepo, runtime: runtimeStore,
 		settingsBus: settingsBus, settings: settingsService, gateway: gatewayService, media: mediaService, quotaRecovery: quotaRecoveryService, accounts: accountService, models: modelService, clientKeys: clientKeyService,
-		accountRepo: accountRepo, modelRepo: modelRepo, providers: providers, web: webAdapter, startup: startup,
+		accountRepo: accountRepo, modelRepo: modelRepo, providers: providers, web: webAdapter, startup: startup, importJobs: importJobs,
 	}, nil
+}
+
+
+// asyncSyncEnqueuer 把导入后的初始同步丢到后台，不阻塞 job 完成。
+type asyncSyncEnqueuer struct {
+	sync *accountsyncapp.Service
+	log  *slog.Logger
+}
+
+func (e *asyncSyncEnqueuer) Enqueue(accountIDs []uint64) {
+	if e == nil || e.sync == nil || len(accountIDs) == 0 {
+		return
+	}
+	ids := append([]uint64(nil), accountIDs...)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		result := e.sync.Sync(ctx, ids...)
+		if e.log != nil {
+			e.log.Info("import_job_async_sync_done", "total", len(ids), "succeeded", result.Succeeded, "failed", result.Failed)
+		}
+	}()
 }
 
 func maxBatchConcurrency(value config.BatchConfig) int {
@@ -296,6 +341,7 @@ func mediaConfig(cfg config.Config) mediaapp.Config {
 // Run 启动 HTTP 服务和本地后台维护任务。
 func (a *Application) Run(ctx context.Context) error {
 	a.audits.Start()
+	defer a.closeImportJobs()
 	defer func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -485,4 +531,16 @@ func minDuration(left, right time.Duration) time.Duration {
 		return left
 	}
 	return right
+}
+
+
+func (a *Application) closeImportJobs() {
+	if a == nil || a.importJobs == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := a.importJobs.Close(ctx); err != nil && a.logger != nil {
+		a.logger.Warn("import_jobs_shutdown_failed", "error", err)
+	}
 }

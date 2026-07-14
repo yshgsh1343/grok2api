@@ -167,16 +167,17 @@ export type BuildConversionResultDTO = {
   failed: number;
   synced: number;
   syncFailed: number;
+  syncSkipped?: boolean;
 };
 
 export type BuildConversionInput =
-  | { all: true; ids?: never }
-  | { all?: false; ids: string[] };
+  | { all: true; ids?: never; skipInitialSync?: boolean }
+  | { all?: false; ids: string[]; skipInitialSync?: boolean };
 
 export type AccountTaskProgressDTO = {
   completed: number;
   total: number;
-  phase?: "importing" | "converting" | "syncing";
+  phase?: "importing" | "converting" | "syncing" | "writing" | "parsing";
 };
 
 export type AccountImportResultDTO = {
@@ -184,6 +185,34 @@ export type AccountImportResultDTO = {
   updated: number;
   synced: number;
   syncFailed: number;
+  failed?: number;
+  skipped?: number;
+  syncSkipped?: boolean;
+  failures?: Array<{ index: number; source?: string; message: string }>;
+};
+
+export type ImportJobMode = "build_oauth" | "web_sso" | "sso_to_build";
+
+export type ImportJobDTO = {
+  id: string;
+  mode: ImportJobMode | string;
+  state: "queued" | "running" | "succeeded" | "failed" | "canceled" | string;
+  phase?: string;
+  message?: string;
+  sourceName?: string;
+  total: number;
+  ok: number;
+  failed: number;
+  skipped: number;
+  created: number;
+  updated: number;
+  syncSkipped: boolean;
+  error?: string;
+  failures?: Array<{ index: number; source?: string; message: string }>;
+  hasFailureReport?: boolean;
+  createdAt: string;
+  startedAt?: string;
+  finishedAt?: string;
 };
 
 type AccountTaskStreamPayload = Partial<BuildConversionResultDTO & AccountTaskProgressDTO & AccountTokenRefreshResultDTO & AccountImportResultDTO> & {
@@ -237,7 +266,7 @@ async function runAccountTask<T>(path: string, body: BodyInit | object | undefin
       signal,
     }, ({ event, data }) => {
       if (event === "progress" && typeof data.completed === "number" && typeof data.total === "number") {
-        const phase = data.phase === "importing" || data.phase === "converting" || data.phase === "syncing" ? data.phase : undefined;
+        const phase = data.phase === "importing" || data.phase === "converting" || data.phase === "syncing" || data.phase === "writing" || data.phase === "parsing" ? data.phase : undefined;
         reportProgress({ completed: data.completed, total: data.total, phase });
         return;
       }
@@ -277,20 +306,68 @@ export function convertWebAccountsToBuild(input: BuildConversionInput, onProgres
   return runAccountTask("/api/admin/v1/accounts/web/convert-to-build", input, ["created", "linked", "skipped", "failed", "synced", "syncFailed"], onProgress, signal);
 }
 
-export function importAccounts(files: readonly File[], onProgress?: (value: AccountTaskProgressDTO) => void, signal?: AbortSignal): Promise<AccountImportResultDTO> {
+export function importAccounts(files: readonly File[], onProgress?: (value: AccountTaskProgressDTO) => void, signal?: AbortSignal, options?: { skipInitialSync?: boolean }): Promise<AccountImportResultDTO> {
   const body = new FormData();
   files.forEach((file) => body.append("files", file, file.name));
-  return runAccountTask("/api/admin/v1/accounts/import", body, ["created", "updated", "synced", "syncFailed"], onProgress, signal);
+  if (options?.skipInitialSync) body.append("skip_initial_sync", "1");
+  return runAccountTask("/api/admin/v1/accounts/import", body, ["created", "updated"], onProgress, signal);
 }
 
-export function importWebAccounts(files: readonly File[], onProgress?: (value: AccountTaskProgressDTO) => void, signal?: AbortSignal): Promise<AccountImportResultDTO> {
+export function importWebAccounts(files: readonly File[], onProgress?: (value: AccountTaskProgressDTO) => void, signal?: AbortSignal, options?: { skipInitialSync?: boolean }): Promise<AccountImportResultDTO> {
   const body = new FormData();
   files.forEach((file) => body.append("files", file, file.name));
-  return runAccountTask("/api/admin/v1/accounts/web/import", body, ["created", "updated", "synced", "syncFailed"], onProgress, signal);
+  if (options?.skipInitialSync) body.append("skip_initial_sync", "1");
+  return runAccountTask("/api/admin/v1/accounts/web/import", body, ["created", "updated"], onProgress, signal);
 }
 
 export function refreshAccountQuota(id: string): Promise<AccountDTO> {
   return apiRequest<AccountDTO>(`/api/admin/v1/accounts/${id}/refresh-quota`, { method: "POST" });
+}
+
+
+export function importWebAccountsToBuild(files: readonly File[], options?: { skipInitialSync?: boolean }, onProgress?: (value: AccountTaskProgressDTO) => void, signal?: AbortSignal): Promise<AccountImportResultDTO> {
+  const body = new FormData();
+  files.forEach((file) => body.append("files", file, file.name));
+  if (options?.skipInitialSync === false) body.append("sync", "1");
+  else body.append("skip_initial_sync", "1");
+  return runAccountTask("/api/admin/v1/accounts/web/import-to-build", body, ["created", "updated"], onProgress, signal);
+}
+
+export function createImportJob(files: readonly File[], mode: ImportJobMode = "sso_to_build", options?: { skipInitialSync?: boolean }): Promise<ImportJobDTO> {
+  const body = new FormData();
+  body.append("mode", mode);
+  files.forEach((file) => body.append("files", file, file.name));
+  if (options?.skipInitialSync === false) body.append("sync", "1");
+  else if (options?.skipInitialSync === true) body.append("skip_initial_sync", "1");
+  return apiRequest<ImportJobDTO>("/api/admin/v1/accounts/import/jobs", { method: "POST", body });
+}
+
+export function listImportJobs(): Promise<{ jobs: ImportJobDTO[] }> {
+  return apiRequest<{ jobs: ImportJobDTO[] }>("/api/admin/v1/accounts/import/jobs");
+}
+
+export function getImportJob(id: string): Promise<ImportJobDTO> {
+  return apiRequest<ImportJobDTO>(`/api/admin/v1/accounts/import/jobs/${id}`);
+}
+
+export function downloadImportJobFailures(id: string): Promise<Blob> {
+  return apiDownload(`/api/admin/v1/accounts/import/jobs/${id}/failures`);
+}
+
+export async function waitImportJob(id: string, onProgress?: (job: ImportJobDTO) => void, signal?: AbortSignal, pollMs = 1000): Promise<ImportJobDTO> {
+  for (;;) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const job = await getImportJob(id);
+    onProgress?.(job);
+    if (job.state === "succeeded" || job.state === "failed" || job.state === "canceled") return job;
+    await new Promise((resolve, reject) => {
+      const timer = window.setTimeout(resolve, pollMs);
+      signal?.addEventListener("abort", () => {
+        window.clearTimeout(timer);
+        reject(new DOMException("Aborted", "AbortError"));
+      }, { once: true });
+    });
+  }
 }
 
 export function exportAccounts(): Promise<Blob> {

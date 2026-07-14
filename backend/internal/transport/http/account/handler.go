@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 
 	accountapp "github.com/chenyme/grok2api/backend/internal/application/account"
 	accountsyncapp "github.com/chenyme/grok2api/backend/internal/application/accountsync"
+	"github.com/chenyme/grok2api/backend/internal/application/importjob"
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 	"github.com/chenyme/grok2api/backend/internal/shared/response"
@@ -39,8 +41,9 @@ const (
 )
 
 type Handler struct {
-	service *accountapp.Service
-	sync    accountSynchronizer
+	service    *accountapp.Service
+	sync       accountSynchronizer
+	importJobs *importjob.Manager
 }
 
 type accountSyncPipeline struct {
@@ -56,6 +59,13 @@ type accountSyncPipeline struct {
 
 func NewHandler(service *accountapp.Service, sync accountSynchronizer) *Handler {
 	return &Handler{service: service, sync: sync}
+}
+
+// SetImportJobs 注入异步导入任务管理器（可选；未设置时 job API 返回 503）。
+func (h *Handler) SetImportJobs(jobs *importjob.Manager) {
+	if h != nil {
+		h.importJobs = jobs
+	}
 }
 
 func (h *Handler) startSyncPipeline(parent context.Context, progress func(completed, total int)) *accountSyncPipeline {
@@ -137,6 +147,11 @@ func (h *Handler) Register(router *gin.RouterGroup) {
 	router.POST("/accounts/web/import", h.importWebAuth)
 	// SSO→Build 一步导入（pool 风格灌号路径）：Device Flow 直接落 Build OAuth。
 	router.POST("/accounts/web/import-to-build", h.importWebToBuild)
+	// 异步导入 job（大批量推荐）：秒回 job id，可查询进度/失败清单。
+	router.GET("/accounts/import/jobs", h.listImportJobs)
+	router.POST("/accounts/import/jobs", h.createImportJob)
+	router.GET("/accounts/import/jobs/:id", h.getImportJob)
+	router.GET("/accounts/import/jobs/:id/failures", h.getImportJobFailures)
 	router.POST("/accounts/web/convert-to-build", h.convertWebToBuild)
 	router.POST("/accounts/web/refresh-quotas", h.refreshAllWebQuotas)
 	router.POST("/accounts/refresh-billing", h.refreshAllBilling)
@@ -719,6 +734,177 @@ func setAccountWriteDeadline(writer http.ResponseWriter) error {
 // writeAccountEvent keeps the event encoder independently testable without starting a heartbeat.
 func writeAccountEvent(c *gin.Context, event string, value any) error {
 	return (&accountEventStream{context: c}).Write(event, value)
+}
+
+
+func (h *Handler) listImportJobs(c *gin.Context) {
+	if h.importJobs == nil {
+		response.Error(c, http.StatusServiceUnavailable, "importJobsUnavailable", "异步导入任务未启用")
+		return
+	}
+	jobs := h.importJobs.List(50)
+	if jobs == nil {
+		jobs = []importjob.Job{}
+	}
+	response.Success(c, http.StatusOK, gin.H{"jobs": jobs})
+}
+
+func (h *Handler) getImportJob(c *gin.Context) {
+	if h.importJobs == nil {
+		response.Error(c, http.StatusServiceUnavailable, "importJobsUnavailable", "异步导入任务未启用")
+		return
+	}
+	id := strings.TrimSpace(c.Param("id"))
+	if id == "" {
+		response.Error(c, http.StatusBadRequest, "invalidId", "缺少 job id")
+		return
+	}
+	job, err := h.importJobs.Get(id)
+	if err != nil {
+		if errors.Is(err, importjob.ErrNotFound) {
+			response.Error(c, http.StatusNotFound, "importJobNotFound", "任务不存在")
+			return
+		}
+		response.Error(c, http.StatusInternalServerError, "importJobGetFailed", "读取导入任务失败")
+		return
+	}
+	response.Success(c, http.StatusOK, job)
+}
+
+func (h *Handler) getImportJobFailures(c *gin.Context) {
+	if h.importJobs == nil {
+		response.Error(c, http.StatusServiceUnavailable, "importJobsUnavailable", "异步导入任务未启用")
+		return
+	}
+	id := strings.TrimSpace(c.Param("id"))
+	data, err := h.importJobs.FailureReport(id)
+	if err != nil {
+		if errors.Is(err, importjob.ErrNotFound) {
+			response.Error(c, http.StatusNotFound, "importJobNotFound", "任务不存在")
+			return
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			response.Error(c, http.StatusNotFound, "importFailureReportMissing", "没有失败清单")
+			return
+		}
+		response.Error(c, http.StatusInternalServerError, "importFailureReportFailed", "读取失败清单失败")
+		return
+	}
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	c.Header("Content-Disposition", `attachment; filename="import-failures-`+id+`.json"`)
+	c.Data(http.StatusOK, "application/json; charset=utf-8", data)
+}
+
+// createImportJob POST /accounts/import/jobs
+// multipart: mode, file(s), skip_initial_sync(optional)
+// mode: build_oauth | web_sso | sso_to_build（默认 sso_to_build）
+func (h *Handler) createImportJob(c *gin.Context) {
+	if h.importJobs == nil {
+		response.Error(c, http.StatusServiceUnavailable, "importJobsUnavailable", "异步导入任务未启用")
+		return
+	}
+	// 先读 multipart，保留文件名后再交给通用读取逻辑。
+	form, err := c.MultipartForm()
+	if err != nil {
+		var sizeError *http.MaxBytesError
+		if errors.As(err, &sizeError) {
+			response.Error(c, http.StatusRequestEntityTooLarge, "accountImportFileTooLarge", "账号凭据文件总大小不能超过 30 MiB")
+			return
+		}
+		response.Error(c, http.StatusBadRequest, "invalidAuthFile", "请选择有效的账号导入文件")
+		return
+	}
+	defer form.RemoveAll()
+
+	mode := ""
+	if values := form.Value["mode"]; len(values) > 0 {
+		mode = values[0]
+	}
+	if mode == "" {
+		mode = c.Query("mode")
+	}
+	if mode == "" {
+		mode = importjob.ModeSSOToBuild
+	}
+	normalized, err := importjob.NormalizeMode(mode)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalidImportMode", "导入模式无效")
+		return
+	}
+
+	// 从 form 读取 skip 字段
+	defaultSkip := normalized == importjob.ModeSSOToBuild
+	if values := form.Value["skip_initial_sync"]; len(values) > 0 {
+		defaultSkip = parseBoolish(values[0])
+	} else if values := form.Value["skipInitialSync"]; len(values) > 0 {
+		defaultSkip = parseBoolish(values[0])
+	} else if values := form.Value["sync"]; len(values) > 0 {
+		defaultSkip = !parseBoolish(values[0])
+	} else if parseBoolish(c.Query("skip_initial_sync")) || parseBoolish(c.Query("skipInitialSync")) {
+		defaultSkip = true
+	} else if parseBoolish(c.Query("sync")) {
+		defaultSkip = false
+	}
+	skipPtr := &defaultSkip
+
+	files := append(form.File["files"], form.File["file"]...)
+	if len(files) == 0 {
+		response.Error(c, http.StatusBadRequest, "invalidAuthFile", "请选择有效的账号导入文件")
+		return
+	}
+	if len(files) > maxAccountImportFiles {
+		response.Error(c, http.StatusBadRequest, "invalidAuthFile", "单次最多选择 1000 个账号文件")
+		return
+	}
+	documents := make([][]byte, 0, len(files))
+	totalBytes := int64(0)
+	source := files[0].Filename
+	for _, file := range files {
+		if file.Size < 0 || totalBytes+file.Size > maxAccountImportBytes {
+			response.Error(c, http.StatusRequestEntityTooLarge, "accountImportFileTooLarge", "账号凭据文件总大小不能超过 30 MiB")
+			return
+		}
+		opened, openErr := file.Open()
+		if openErr != nil {
+			response.Error(c, http.StatusBadRequest, "invalidAuthFile", "无法读取账号导入文件")
+			return
+		}
+		data, readErr := io.ReadAll(io.LimitReader(opened, maxAccountImportBytes-totalBytes+1))
+		_ = opened.Close()
+		if readErr != nil {
+			response.Error(c, http.StatusBadRequest, "invalidAuthFile", "无法读取账号导入文件")
+			return
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > maxAccountImportBytes {
+			response.Error(c, http.StatusRequestEntityTooLarge, "accountImportFileTooLarge", "账号凭据文件总大小不能超过 30 MiB")
+			return
+		}
+		documents = append(documents, data)
+	}
+	job, err := h.importJobs.SubmitDocuments(normalized, source, documents, skipPtr)
+	if err != nil {
+		writeImportJobError(c, err)
+		return
+	}
+	response.Success(c, http.StatusAccepted, job)
+}
+
+func writeImportJobError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, importjob.ErrBusy):
+		response.Error(c, http.StatusTooManyRequests, "importJobsBusy", "导入任务已满，请稍后重试")
+	case errors.Is(err, importjob.ErrClosed):
+		response.Error(c, http.StatusServiceUnavailable, "importJobsClosed", "导入任务正在关闭")
+	case errors.Is(err, importjob.ErrInvalidMode):
+		response.Error(c, http.StatusBadRequest, "invalidImportMode", "导入模式无效")
+	case errors.Is(err, importjob.ErrEmptyUpload):
+		response.Error(c, http.StatusBadRequest, "invalidAuthFile", "上传文件为空")
+	case errors.Is(err, importjob.ErrUploadLarge):
+		response.Error(c, http.StatusRequestEntityTooLarge, "accountImportFileTooLarge", "账号凭据文件总大小不能超过 30 MiB")
+	default:
+		response.Error(c, http.StatusInternalServerError, "importJobCreateFailed", "无法创建导入任务")
+	}
 }
 
 // importFile：web=false 导 Build JSON；web=true 且 toBuild=false 导 Web SSO；

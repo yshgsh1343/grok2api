@@ -9,6 +9,7 @@ import (
 	_ "github.com/chenyme/grok2api/backend/docs"
 	accountapp "github.com/chenyme/grok2api/backend/internal/application/account"
 	accountsyncapp "github.com/chenyme/grok2api/backend/internal/application/accountsync"
+	"github.com/chenyme/grok2api/backend/internal/application/importjob"
 	adminauthapp "github.com/chenyme/grok2api/backend/internal/application/adminauth"
 	auditapp "github.com/chenyme/grok2api/backend/internal/application/audit"
 	clientkeyapp "github.com/chenyme/grok2api/backend/internal/application/clientkey"
@@ -50,6 +51,7 @@ type Dependencies struct {
 	AdminAuth    *adminauthapp.Service
 	Accounts     *accountapp.Service
 	AccountSync  *accountsyncapp.Service
+	ImportJobs   *importjob.Manager
 	Models       *modelapp.Service
 	ClientKeys   *clientkeyapp.Service
 	Audits       *auditapp.Service
@@ -109,7 +111,9 @@ func New(deps Dependencies) *gin.Engine {
 	adminProtected := adminRoot.Group("")
 	adminProtected.Use(middleware.AdminAuth(deps.AdminAuth))
 	authHandler.RegisterAuthenticated(adminProtected)
-	accounthttp.NewHandler(deps.Accounts, deps.AccountSync).Register(adminProtected)
+	accountHandler := accounthttp.NewHandler(deps.Accounts, deps.AccountSync)
+	accountHandler.SetImportJobs(deps.ImportJobs)
+	accountHandler.Register(adminProtected)
 	modelhttp.NewHandler(deps.Models).Register(adminProtected)
 	clientkeyhttp.NewHandler(deps.ClientKeys).Register(adminProtected)
 	audithttp.NewHandler(deps.Audits).Register(adminProtected)

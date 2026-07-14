@@ -36,11 +36,14 @@ import {
   deleteAccount,
   deleteAccounts,
   convertWebAccountsToBuild,
+  createImportJob,
   exportAccounts,
   getAccountSummary,
   importAccounts,
   importWebAccounts,
+  importWebAccountsToBuild,
   listAccounts,
+  waitImportJob,
   pollDeviceAuthorization,
   refreshAccountBilling,
   refreshAccountsBilling,
@@ -74,6 +77,7 @@ export function AccountsPage() {
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const importModeRef = useRef<"default" | "sso_to_build" | "async_sso_to_build">("default");
   const syncAbortRef = useRef<AbortController | null>(null);
   const renewalAbortRef = useRef<AbortController | null>(null);
   const conversionAbortRef = useRef<AbortController | null>(null);
@@ -262,14 +266,30 @@ export function AccountsPage() {
   });
 
   const importMutation = useMutation({
-    mutationFn: (files: File[]) => {
+    mutationFn: async (input: { files: File[]; mode?: "default" | "sso_to_build" | "async_sso_to_build" }) => {
+      const files = input.files;
+      const mode = input.mode ?? "default";
       const controller = new AbortController();
       importAbortRef.current = controller;
       const toastID = toast.loading(t("common.importingProgress", { completed: 0, total: "…" }));
       importToastRef.current = toastID;
       const onProgress = (progress: AccountTaskProgressDTO) => {
-        toast.loading(t(progress.phase === "syncing" ? "common.syncingProgress" : "common.importingProgress", progress), { id: toastID });
+        const key = progress.phase === "syncing" ? "common.syncingProgress" : progress.phase === "converting" ? "common.convertingProgress" : "common.importingProgress";
+        toast.loading(t(key, progress), { id: toastID });
       };
+      if (mode === "async_sso_to_build") {
+        const job = await createImportJob(files, "sso_to_build", { skipInitialSync: true });
+        const finalJob = await waitImportJob(job.id, (current) => {
+          toast.loading(t("common.importingProgress", { completed: current.ok + current.failed, total: Math.max(current.total, current.ok + current.failed) || "…" }), { id: toastID });
+        }, controller.signal);
+        if (finalJob.state === "failed") {
+          throw new Error(finalJob.error || "import job failed");
+        }
+        return { created: finalJob.created, updated: finalJob.updated, synced: 0, syncFailed: 0, failed: finalJob.failed, skipped: finalJob.skipped, syncSkipped: finalJob.syncSkipped };
+      }
+      if (mode === "sso_to_build") {
+        return importWebAccountsToBuild(files, { skipInitialSync: true }, onProgress, controller.signal);
+      }
       return provider === "grok_web" ? importWebAccounts(files, onProgress, controller.signal) : importAccounts(files, onProgress, controller.signal);
     },
     onSuccess: (result) => {
@@ -278,7 +298,11 @@ export function AccountsPage() {
       importAbortRef.current = null;
       setQuickImportOpen(false);
       setQuickImportTokens("");
-      if (result.syncFailed > 0) {
+      if ((result.failed ?? 0) > 0) {
+        toast.warning(t("accounts.imported", result) + ` (failed=${result.failed})`);
+        return;
+      }
+      if ((result.syncFailed ?? 0) > 0) {
         toast.warning(t("accounts.importedWithSyncFailures", result));
         return;
       }
@@ -392,7 +416,7 @@ export function AccountsPage() {
   function submitQuickImport(): void {
     const value = quickImportTokens.trim();
     if (!value) return;
-    importMutation.mutate([new File([value], "grok-web-sso-tokens.txt", { type: "text/plain" })]);
+    importMutation.mutate({ files: [new File([value], "grok-web-sso-tokens.txt", { type: "text/plain" })], mode: "sso_to_build" });
   }
 
   async function startDeviceLogin(): Promise<void> {
@@ -499,7 +523,7 @@ export function AccountsPage() {
           onChange={(event) => {
             const files = Array.from(event.target.files ?? []);
             if (files.length > 0) {
-              importMutation.mutate(files);
+              importMutation.mutate({ files, mode: importModeRef.current });
             }
             event.target.value = "";
           }}
@@ -557,7 +581,9 @@ export function AccountsPage() {
                   <DropdownMenuContent align="end">
                     {provider === "grok_build" ? <DropdownMenuItem onClick={() => void startDeviceLogin()}><ExternalLink />{t("accounts.deviceLogin")}</DropdownMenuItem> : null}
                     {provider === "grok_web" ? <DropdownMenuItem disabled={importMutation.isPending} onClick={() => setQuickImportOpen(true)}><ClipboardPaste />{t("accounts.quickImportSSO")}</DropdownMenuItem> : null}
-                    <DropdownMenuItem disabled={importMutation.isPending} onClick={() => fileInputRef.current?.click()}><FileUp />{provider === "grok_web" ? t("accounts.importWebFile") : t("accounts.importAuth")}</DropdownMenuItem>
+                    <DropdownMenuItem disabled={importMutation.isPending} onClick={() => { importModeRef.current = provider === "grok_web" ? "sso_to_build" : "default"; fileInputRef.current?.click(); }}><FileUp />{provider === "grok_web" ? t("accounts.importSSOToBuild") : t("accounts.importAuth")}</DropdownMenuItem>
+                    {provider === "grok_web" ? <DropdownMenuItem disabled={importMutation.isPending} onClick={() => { importModeRef.current = "async_sso_to_build"; fileInputRef.current?.click(); }}><FileUp />{t("accounts.importSSOToBuildAsync")}</DropdownMenuItem> : null}
+                    {provider === "grok_web" ? <DropdownMenuItem disabled={importMutation.isPending} onClick={() => { importModeRef.current = "default"; fileInputRef.current?.click(); }}><FileUp />{t("accounts.importWebFile")}</DropdownMenuItem> : null}
                     {hasAccounts && provider === "grok_build" ? (
                       <>
                         <DropdownMenuSeparator />

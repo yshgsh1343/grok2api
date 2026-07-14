@@ -719,8 +719,7 @@ func (s *Service) persistImportedSeeds(ctx context.Context, seeds []provider.Cre
 }
 
 // ImportSSOToBuildDocumentsWithProgress 解析 Web SSO 文本/JSON，经 Device Flow 一步落成 Build OAuth 账号。
-// 对齐 pool 的 sso 导入：换票 + 批写；不强制 observer（初始 sync 由 handler 可选接入）。
-// 单号失败记入 Failures 并继续，不因个别坏 cookie 杀掉整批。
+// 对齐 pool：分块换票 → 立刻批写（流水线），单号失败记 Failures 并继续。
 func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, documents [][]byte, observer ImportedAccountObserver, progress BatchProgressObserver) (SSOToBuildImportResult, error) {
 	adapter, ok := s.providers.CredentialCodec(accountdomain.ProviderWeb)
 	if !ok {
@@ -777,10 +776,19 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 		err   error
 	}
 
-	// 分块并发换票，控制瞬时上游压力（pool chunk 思路）。
-	converted := make([]provider.CredentialSeed, 0, len(seeds))
+	// 自适应并发：遇 429/rate_limited 降 workers，连续成功再缓慢恢复。
+	workers := s.conversionPool.Limit()
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > 16 {
+		workers = 16
+	}
+	chunk := ssoToBuildConvertChunk
 	var progressMu sync.Mutex
 	completed := 0
+	rateHits := 0
+	successStreak := 0
 	reportProgress := func() {
 		if progress == nil {
 			return
@@ -790,16 +798,27 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 		progressMu.Unlock()
 		_ = progress(n, len(seeds))
 	}
-	for start := 0; start < len(seeds); start += ssoToBuildConvertChunk {
+
+	for start := 0; start < len(seeds); {
 		if err := ctx.Err(); err != nil {
+			if result.Created+result.Updated > 0 {
+				return result, nil
+			}
 			return result, err
 		}
-		end := min(start+ssoToBuildConvertChunk, len(seeds))
+		// 动态 chunk：限流时缩小批次
+		if rateHits > 0 && chunk > 8 {
+			chunk = max(8, chunk/2)
+		} else if rateHits == 0 && successStreak > 3 && chunk < ssoToBuildConvertChunk {
+			chunk = min(ssoToBuildConvertChunk, chunk+4)
+		}
+		end := min(start+chunk, len(seeds))
 		indices := make([]int, end-start)
 		for i := range indices {
 			indices[i] = start + i
 		}
-		outcomes, summary, runErr := batch.MapObserved(ctx, indices, batch.Options{Workers: s.conversionPool.Limit(), Pool: s.conversionPool}, func(workCtx context.Context, index int) (itemOutcome, error) {
+		useWorkers := min(workers, len(indices))
+		outcomes, summary, runErr := batch.MapObserved(ctx, indices, batch.Options{Workers: useWorkers, Pool: s.conversionPool}, func(workCtx context.Context, index int) (itemOutcome, error) {
 			src := seeds[index]
 			meta := accountdomain.Credential{
 				Provider:  accountdomain.ProviderWeb,
@@ -825,29 +844,16 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 			reportProgress()
 		})
 		s.logBatchSummary("sso_to_build_convert", s.conversionPool, summary, runErr)
-		if runErr != nil && len(converted) == 0 && summary.Succeeded == 0 {
-			// 整块尚未产出任何成功结果时，向上抛出（如 ctx 取消）。
-			// 已有成功条目则继续汇总，尽量落库。
-			hasPartial := false
-			for _, execution := range outcomes {
-				if execution.Completed && execution.Err == nil && execution.Value.err == nil && execution.Value.seed.AccessToken != "" {
-					hasPartial = true
-					break
-				}
-			}
-			if !hasPartial {
-				return result, runErr
-			}
-		}
+
+		chunkSeeds := make([]provider.CredentialSeed, 0, len(indices))
+		chunkRateLimited := false
 		for i, execution := range outcomes {
 			if !execution.Completed {
 				result.Failed++
 				idx := indices[i]
 				if len(result.Failures) < 200 {
 					result.Failures = append(result.Failures, SSOToBuildFailure{
-						Index:   idx + 1,
-						Source:  seeds[idx].SourceKey,
-						Message: "conversion canceled or incomplete",
+						Index: idx + 1, Source: seeds[idx].SourceKey, Message: "conversion canceled or incomplete",
 					})
 				}
 				continue
@@ -863,11 +869,12 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 				if item.index >= 0 && item.index < len(seeds) && seeds[item.index].SourceKey != "" {
 					src = seeds[item.index].SourceKey
 				}
+				if provider.IsRateLimited(item.err) {
+					chunkRateLimited = true
+				}
 				if len(result.Failures) < 200 {
 					result.Failures = append(result.Failures, SSOToBuildFailure{
-						Index:   item.index + 1,
-						Source:  src,
-						Message: item.err.Error(),
+						Index: item.index + 1, Source: src, Message: item.err.Error(),
 					})
 				}
 				s.logger.Warn("sso_to_build_convert_failed", "index", item.index+1, "error", item.err)
@@ -877,26 +884,57 @@ func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, doc
 				result.Failed++
 				continue
 			}
-			converted = append(converted, item.seed)
+			chunkSeeds = append(chunkSeeds, item.seed)
 		}
+
+		// 流水线：本 chunk 换票成功的立刻落库，不等待全文件。
+		if len(chunkSeeds) > 0 {
+			persist, err := s.persistImportedSeeds(ctx, chunkSeeds, observer, nil)
+			if err != nil {
+				if result.Created+result.Updated > 0 {
+					s.logger.Error("sso_to_build_persist_partial_failed", "error", err, "chunk_start", start)
+					return result, nil
+				}
+				return result, err
+			}
+			result.Created += persist.Created
+			result.Updated += persist.Updated
+			result.AccountIDs = append(result.AccountIDs, persist.AccountIDs...)
+			successStreak++
+		}
+
+		if chunkRateLimited {
+			rateHits++
+			successStreak = 0
+			if workers > 2 {
+				workers = max(2, workers/2)
+			}
+			// 短暂退避，降低连打 429
+			backoff := time.Duration(min(rateHits, 6)) * time.Second
+			s.logger.Warn("sso_to_build_rate_limited", "workers", workers, "chunk", chunk, "backoff", backoff.String())
+			select {
+			case <-ctx.Done():
+			case <-time.After(backoff):
+			}
+		} else if rateHits > 0 {
+			rateHits = max(0, rateHits-1)
+			if successStreak >= 2 && workers < s.conversionPool.Limit() {
+				workers = min(s.conversionPool.Limit(), workers+1)
+			}
+		}
+
+		if runErr != nil && result.Created+result.Updated == 0 && len(chunkSeeds) == 0 {
+			return result, runErr
+		}
+		start = end
 	}
 
-	if len(converted) == 0 {
+	if result.Created+result.Updated == 0 {
 		if result.Failed > 0 {
 			return result, nil
 		}
 		return result, fmt.Errorf("%w: 没有成功转换的账号", ErrInvalidImport)
 	}
-
-	// 批写 Build 凭证（与普通 import 相同的 UpsertManyByIdentity 路径）。
-	persist, err := s.persistImportedSeeds(ctx, converted, observer, nil)
-	if err != nil {
-		return result, err
-	}
-	result.Created = persist.Created
-	result.Updated = persist.Updated
-	result.AccountIDs = persist.AccountIDs
-	// progress 已在 convert 阶段按条推进；写库不再重复刷 total，避免前端回跳。
 	return result, nil
 }
 
