@@ -47,8 +47,9 @@ const (
 	webQuotaRefreshTimeout                    = 30 * time.Second
 	maxCredentialExportAccounts               = 10000
 	maxCredentialImportAccounts               = 10000
-	credentialImportChunkSize                 = 100
-	maxBuildConversionAccounts                = 1000
+	credentialImportChunkSize                 = 200 // 对齐 pool 批写思路：加大落库分块
+	maxBuildConversionAccounts                = 5000 // 分批/一步导入场景放宽；仍可由调用方切片
+	ssoToBuildConvertChunk                    = 24   // 对齐 pool SSO chunk
 )
 
 type webQuotaRefreshState struct {
@@ -140,6 +141,23 @@ type BuildConversionResult struct {
 	Skipped         int
 	Failed          int
 	BuildAccountIDs []uint64
+}
+
+// SSOToBuildImportResult 是「SSO→Build 一步导入」结果（pool 风格灌号路径）。
+type SSOToBuildImportResult struct {
+	Created    int
+	Updated    int
+	Failed     int
+	Skipped    int
+	AccountIDs []uint64
+	// Failures 仅返回有界摘要，避免把 SSO 明文带回响应。
+	Failures []SSOToBuildFailure
+}
+
+type SSOToBuildFailure struct {
+	Index   int    `json:"index"`
+	Source  string `json:"source,omitempty"`
+	Message string `json:"message"`
 }
 
 type ListFilter struct {
@@ -700,6 +718,188 @@ func (s *Service) persistImportedSeeds(ctx context.Context, seeds []provider.Cre
 	return result, nil
 }
 
+// ImportSSOToBuildDocumentsWithProgress 解析 Web SSO 文本/JSON，经 Device Flow 一步落成 Build OAuth 账号。
+// 对齐 pool 的 sso 导入：换票 + 批写；不强制 observer（初始 sync 由 handler 可选接入）。
+// 单号失败记入 Failures 并继续，不因个别坏 cookie 杀掉整批。
+func (s *Service) ImportSSOToBuildDocumentsWithProgress(ctx context.Context, documents [][]byte, observer ImportedAccountObserver, progress BatchProgressObserver) (SSOToBuildImportResult, error) {
+	adapter, ok := s.providers.CredentialCodec(accountdomain.ProviderWeb)
+	if !ok {
+		return SSOToBuildImportResult{}, fmt.Errorf("Grok Web Provider 未注册")
+	}
+	converter, ok := s.providers.DirectSSOBuildConverter(accountdomain.ProviderWeb)
+	if !ok {
+		return SSOToBuildImportResult{}, fmt.Errorf("Grok Web SSO→Build 直接转换能力未注册")
+	}
+	if len(documents) == 0 {
+		return SSOToBuildImportResult{}, fmt.Errorf("%w: 没有可导入的账号文件", ErrInvalidImport)
+	}
+
+	seeds := make([]provider.CredentialSeed, 0)
+	seen := make(map[string]struct{})
+	parsedAccounts := 0
+	for index, document := range documents {
+		values, err := adapter.ParseImportedCredentials(document)
+		if err != nil {
+			if errors.Is(err, provider.ErrCredentialLimit) {
+				return SSOToBuildImportResult{}, fmt.Errorf("%w: 单次最多导入 %d 个账号", ErrImportLimit, maxCredentialImportAccounts)
+			}
+			return SSOToBuildImportResult{}, fmt.Errorf("%w: 第 %d 个文件: %v", ErrInvalidImport, index+1, err)
+		}
+		parsedAccounts += len(values)
+		if parsedAccounts > maxCredentialImportAccounts {
+			return SSOToBuildImportResult{}, fmt.Errorf("%w: 单次最多导入 %d 个账号", ErrImportLimit, maxCredentialImportAccounts)
+		}
+		for _, value := range values {
+			if value.SourceKey != "" {
+				key := string(value.Provider) + "\x00" + value.SourceKey
+				if _, exists := seen[key]; exists {
+					continue
+				}
+				seen[key] = struct{}{}
+			}
+			seeds = append(seeds, value)
+		}
+	}
+	if len(seeds) == 0 {
+		return SSOToBuildImportResult{}, fmt.Errorf("%w: 没有有效的 SSO 条目", ErrInvalidImport)
+	}
+
+	result := SSOToBuildImportResult{AccountIDs: make([]uint64, 0, len(seeds))}
+	if progress != nil {
+		if err := progress(0, len(seeds)); err != nil {
+			return SSOToBuildImportResult{}, err
+		}
+	}
+
+	type itemOutcome struct {
+		index int
+		seed  provider.CredentialSeed
+		err   error
+	}
+
+	// 分块并发换票，控制瞬时上游压力（pool chunk 思路）。
+	converted := make([]provider.CredentialSeed, 0, len(seeds))
+	var progressMu sync.Mutex
+	completed := 0
+	reportProgress := func() {
+		if progress == nil {
+			return
+		}
+		progressMu.Lock()
+		n := completed
+		progressMu.Unlock()
+		_ = progress(n, len(seeds))
+	}
+	for start := 0; start < len(seeds); start += ssoToBuildConvertChunk {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		end := min(start+ssoToBuildConvertChunk, len(seeds))
+		indices := make([]int, end-start)
+		for i := range indices {
+			indices[i] = start + i
+		}
+		outcomes, summary, runErr := batch.MapObserved(ctx, indices, batch.Options{Workers: s.conversionPool.Limit(), Pool: s.conversionPool}, func(workCtx context.Context, index int) (itemOutcome, error) {
+			src := seeds[index]
+			meta := accountdomain.Credential{
+				Provider:  accountdomain.ProviderWeb,
+				AuthType:  accountdomain.AuthTypeSSO,
+				Name:      src.Name,
+				SourceKey: src.SourceKey,
+				WebTier:   src.WebTier,
+			}
+			buildSeed, convErr := converter.ConvertSSOTokenToBuild(workCtx, src.AccessToken, meta)
+			if convErr != nil {
+				return itemOutcome{index: index, err: convErr}, nil
+			}
+			buildSeed.Provider = accountdomain.ProviderBuild
+			buildSeed.AuthType = accountdomain.AuthTypeOAuth
+			if strings.TrimSpace(buildSeed.Name) == "" {
+				buildSeed.Name = src.Name
+			}
+			return itemOutcome{index: index, seed: buildSeed}, nil
+		}, func(_ int, _ batch.Result[itemOutcome]) {
+			progressMu.Lock()
+			completed++
+			progressMu.Unlock()
+			reportProgress()
+		})
+		s.logBatchSummary("sso_to_build_convert", s.conversionPool, summary, runErr)
+		if runErr != nil && len(converted) == 0 && summary.Succeeded == 0 {
+			// 整块尚未产出任何成功结果时，向上抛出（如 ctx 取消）。
+			// 已有成功条目则继续汇总，尽量落库。
+			hasPartial := false
+			for _, execution := range outcomes {
+				if execution.Completed && execution.Err == nil && execution.Value.err == nil && execution.Value.seed.AccessToken != "" {
+					hasPartial = true
+					break
+				}
+			}
+			if !hasPartial {
+				return result, runErr
+			}
+		}
+		for i, execution := range outcomes {
+			if !execution.Completed {
+				result.Failed++
+				idx := indices[i]
+				if len(result.Failures) < 200 {
+					result.Failures = append(result.Failures, SSOToBuildFailure{
+						Index:   idx + 1,
+						Source:  seeds[idx].SourceKey,
+						Message: "conversion canceled or incomplete",
+					})
+				}
+				continue
+			}
+			item := execution.Value
+			if execution.Err != nil {
+				item.index = indices[i]
+				item.err = execution.Err
+			}
+			if item.err != nil {
+				result.Failed++
+				src := "entry"
+				if item.index >= 0 && item.index < len(seeds) && seeds[item.index].SourceKey != "" {
+					src = seeds[item.index].SourceKey
+				}
+				if len(result.Failures) < 200 {
+					result.Failures = append(result.Failures, SSOToBuildFailure{
+						Index:   item.index + 1,
+						Source:  src,
+						Message: item.err.Error(),
+					})
+				}
+				s.logger.Warn("sso_to_build_convert_failed", "index", item.index+1, "error", item.err)
+				continue
+			}
+			if strings.TrimSpace(item.seed.AccessToken) == "" && strings.TrimSpace(item.seed.RefreshToken) == "" {
+				result.Failed++
+				continue
+			}
+			converted = append(converted, item.seed)
+		}
+	}
+
+	if len(converted) == 0 {
+		if result.Failed > 0 {
+			return result, nil
+		}
+		return result, fmt.Errorf("%w: 没有成功转换的账号", ErrInvalidImport)
+	}
+
+	// 批写 Build 凭证（与普通 import 相同的 UpsertManyByIdentity 路径）。
+	persist, err := s.persistImportedSeeds(ctx, converted, observer, nil)
+	if err != nil {
+		return result, err
+	}
+	result.Created = persist.Created
+	result.Updated = persist.Updated
+	result.AccountIDs = persist.AccountIDs
+	// progress 已在 convert 阶段按条推进；写库不再重复刷 total，避免前端回跳。
+	return result, nil
+}
+
 // ConvertWebAccountsToBuild 使用 Web SSO 自动完成 xAI Device Flow，并建立唯一的 Web/Build 账号关联。
 func (s *Service) ConvertWebAccountsToBuild(ctx context.Context, ids []uint64) (BuildConversionResult, error) {
 	return s.ConvertWebAccountsToBuildWithObserver(ctx, ids, nil)
@@ -734,7 +934,7 @@ func (s *Service) ConvertAllWebAccountsToBuildWithProgress(ctx context.Context, 
 		return BuildConversionResult{}, err
 	}
 	if len(ids) > maxBuildConversionAccounts {
-		return BuildConversionResult{}, invalidInput("未关联账号超过 1000 个，请分批勾选转换")
+		return BuildConversionResult{}, invalidInput(fmt.Sprintf("未关联账号超过 %d 个，请分批勾选转换或使用 /accounts/web/import-to-build 一步导入", maxBuildConversionAccounts))
 	}
 	if len(ids) == 0 {
 		if progress != nil {

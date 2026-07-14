@@ -195,6 +195,13 @@ type BuildCredentialConverter interface {
 	ConvertToBuild(ctx context.Context, credential account.Credential) (CredentialSeed, error)
 }
 
+// DirectSSOBuildConverter 支持用明文 SSO cookie 直接换 Build OAuth，
+// 跳过「先落 Web 账号再 convert」的两阶段路径（对齐 pool 的 sso→credential 一步导入）。
+type DirectSSOBuildConverter interface {
+	BuildCredentialConverter
+	ConvertSSOTokenToBuild(ctx context.Context, ssoToken string, meta account.Credential) (CredentialSeed, error)
+}
+
 type QuotaAdapter interface {
 	Adapter
 	SyncQuota(ctx context.Context, credential account.Credential) (QuotaSnapshot, error)
@@ -309,6 +316,15 @@ func (r *Registry) BuildConverter(value account.Provider) (BuildCredentialConver
 		return nil, false
 	}
 	result, ok := adapter.(BuildCredentialConverter)
+	return result, ok
+}
+
+func (r *Registry) DirectSSOBuildConverter(value account.Provider) (DirectSSOBuildConverter, bool) {
+	adapter, ok := r.Get(value)
+	if !ok {
+		return nil, false
+	}
+	result, ok := adapter.(DirectSSOBuildConverter)
 	return result, ok
 }
 

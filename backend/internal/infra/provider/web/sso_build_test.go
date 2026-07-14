@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 type scriptedSSOClient struct {
@@ -61,5 +62,31 @@ func TestSSOBuildConversionSanitizesTokenAndURLs(t *testing.T) {
 		if safeXAIURL(value) {
 			t.Fatalf("unsafe URL accepted: %s", value)
 		}
+	}
+}
+
+func TestSSOBuildPollTokenIssuesFirstRequestImmediately(t *testing.T) {
+	// 首次应立刻 POST /oauth2/token，而不是先 sleep interval。
+	// 用 30s interval：若仍先 sleep，测试会超时失败。
+	client := &scriptedSSOClient{responses: []*http.Response{
+		{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"access_token":"at","refresh_token":"rt","expires_in":3600}`))},
+	}}
+	flow := &ssoBuildFlow{client: client, userAgent: "test-agent", cookies: map[string]string{"sso": "secret"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	started := time.Now()
+	token, err := flow.pollToken(ctx, "device-code", 30*time.Second, 60*time.Second)
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token.AccessToken != "at" || token.RefreshToken != "rt" {
+		t.Fatalf("token = %+v", token)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("first poll waited too long: %s", elapsed)
+	}
+	if len(client.requests) != 1 || client.requests[0].URL.Path != "/oauth2/token" {
+		t.Fatalf("requests = %#v", client.requests)
 	}
 }

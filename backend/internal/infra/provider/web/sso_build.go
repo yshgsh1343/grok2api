@@ -50,11 +50,22 @@ func (a *Adapter) ConvertToBuild(ctx context.Context, credential accountdomain.C
 	if err != nil {
 		return provider.CredentialSeed{}, fmt.Errorf("解密 Grok Web SSO: %w", err)
 	}
-	token = normalizeSSOToken(token)
+	return a.ConvertSSOTokenToBuild(ctx, token, credential)
+}
+
+// ConvertSSOTokenToBuild 直接用明文 SSO cookie 走 Device Flow，产出 Build OAuth 凭证。
+// 供「SSO→Build 一步导入」使用，避免先落 Web 账号再二次转换。
+func (a *Adapter) ConvertSSOTokenToBuild(ctx context.Context, ssoToken string, meta accountdomain.Credential) (provider.CredentialSeed, error) {
+	token := normalizeSSOToken(ssoToken)
 	if token == "" {
 		return provider.CredentialSeed{}, provider.ErrUnauthorized
 	}
-	lease, err := a.egress.Acquire(ctx, egressdomain.ScopeWeb, "sso-build:"+credential.SourceKey)
+	sourceKey := strings.TrimSpace(meta.SourceKey)
+	if sourceKey == "" {
+		sourceKey = "sso:" + security.HashToken(token)
+	}
+	leaseKey := "sso-build:" + sourceKey
+	lease, err := a.egress.Acquire(ctx, egressdomain.ScopeWeb, leaseKey)
 	if err != nil {
 		return provider.CredentialSeed{}, err
 	}
@@ -65,7 +76,13 @@ func (a *Adapter) ConvertToBuild(ctx context.Context, credential accountdomain.C
 		client: lease, userAgent: lease.UserAgent,
 		cookies: map[string]string{"sso": token, "sso-rw": token},
 	}
-	seed, err := flow.convert(requestCtx, credential)
+	if meta.Name == "" {
+		meta.Name = "Grok Web " + security.HashToken(token)[:8]
+	}
+	if meta.SourceKey == "" {
+		meta.SourceKey = sourceKey
+	}
+	seed, err := flow.convert(requestCtx, meta)
 	if err != nil {
 		a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, conversionStatus(err), err)
 		return provider.CredentialSeed{}, err
@@ -176,14 +193,23 @@ func (f *ssoBuildFlow) pollToken(ctx context.Context, deviceCode string, interva
 		interval = time.Second
 	}
 	deadline := time.Now().Add(min(expiresIn, 75*time.Second))
+	// 首次立即轮询（对齐 pool LocalConverter）：verify/approve 后 token 往往已就绪，
+	// 先 sleep 一轮 interval 会给每号白加数秒延迟。
+	first := true
 	for time.Now().Before(deadline) {
-		timer := time.NewTimer(interval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ssoBuildToken{}, ctx.Err()
-		case <-timer.C:
+		if err := ctx.Err(); err != nil {
+			return ssoBuildToken{}, err
 		}
+		if !first {
+			timer := time.NewTimer(interval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ssoBuildToken{}, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		first = false
 		status, _, body, err := f.do(ctx, http.MethodPost, ssoTokenURL, url.Values{
 			"grant_type": {"urn:ietf:params:oauth:grant-type:device_code"}, "client_id": {ssoBuildClientID}, "device_code": {deviceCode},
 		})

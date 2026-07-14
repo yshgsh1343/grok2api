@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -134,6 +135,8 @@ func (h *Handler) Register(router *gin.RouterGroup) {
 	router.POST("/accounts/device/:sessionId/poll", h.pollDevice)
 	router.POST("/accounts/import", h.importAuth)
 	router.POST("/accounts/web/import", h.importWebAuth)
+	// SSO→Build 一步导入（pool 风格灌号路径）：Device Flow 直接落 Build OAuth。
+	router.POST("/accounts/web/import-to-build", h.importWebToBuild)
 	router.POST("/accounts/web/convert-to-build", h.convertWebToBuild)
 	router.POST("/accounts/web/refresh-quotas", h.refreshAllWebQuotas)
 	router.POST("/accounts/refresh-billing", h.refreshAllBilling)
@@ -173,6 +176,9 @@ type batchDeleteRequest struct {
 type buildConversionRequest struct {
 	IDs []string `json:"ids"`
 	All bool     `json:"all"`
+	// SkipInitialSync=true 时只做转换/落库，不阻塞等待额度/模型初始同步（pool 风格）。
+	// 表单字段同名：skip_initial_sync / skipInitialSync。
+	SkipInitialSync bool `json:"skipInitialSync"`
 }
 
 type buildConversionResponse struct {
@@ -182,6 +188,8 @@ type buildConversionResponse struct {
 	Failed     int `json:"failed"`
 	Synced     int `json:"synced"`
 	SyncFailed int `json:"syncFailed"`
+	// SyncSkipped 表示调用方选择跳过初始同步。
+	SyncSkipped bool `json:"syncSkipped,omitempty"`
 }
 
 type accountTaskProgressResponse struct {
@@ -206,6 +214,17 @@ type accountImportResponse struct {
 	Updated    int `json:"updated"`
 	Synced     int `json:"synced"`
 	SyncFailed int `json:"syncFailed"`
+	// Failed / Failures 用于 SSO→Build 一步导入的部分失败汇总。
+	Failed      int                         `json:"failed,omitempty"`
+	Skipped     int                         `json:"skipped,omitempty"`
+	SyncSkipped bool                        `json:"syncSkipped,omitempty"`
+	Failures    []accountImportFailureItem  `json:"failures,omitempty"`
+}
+
+type accountImportFailureItem struct {
+	Index   int    `json:"index"`
+	Source  string `json:"source,omitempty"`
+	Message string `json:"message"`
 }
 
 type accountResponse struct {
@@ -469,11 +488,16 @@ func (h *Handler) pollDevice(c *gin.Context) {
 }
 
 func (h *Handler) importAuth(c *gin.Context) {
-	h.importFile(c, false)
+	h.importFile(c, false, false)
 }
 
 func (h *Handler) importWebAuth(c *gin.Context) {
-	h.importFile(c, true)
+	h.importFile(c, true, false)
+}
+
+// importWebToBuild：SSO 文本/JSON → Device Flow → Build OAuth 一步导入。
+func (h *Handler) importWebToBuild(c *gin.Context) {
+	h.importFile(c, true, true)
 }
 
 func (h *Handler) convertWebToBuild(c *gin.Context) {
@@ -495,34 +519,56 @@ func (h *Handler) convertWebToBuild(c *gin.Context) {
 			return
 		}
 	}
-	h.streamWebToBuildConversion(c, request.All, ids)
+	// JSON 体可显式 skipInitialSync；query 也可覆盖。
+	if parseBoolish(c.Query("skip_initial_sync")) || parseBoolish(c.Query("skipInitialSync")) {
+		request.SkipInitialSync = true
+	}
+	h.streamWebToBuildConversion(c, request.All, ids, request.SkipInitialSync)
 }
 
-func (h *Handler) runWebToBuildConversion(ctx context.Context, all bool, ids []uint64, progress accountapp.BatchProgressObserver, syncProgress func(completed, total int)) (accountapp.BuildConversionResult, accountsyncapp.Result, error) {
-	pipeline := h.startSyncPipeline(ctx, syncProgress)
+func (h *Handler) runWebToBuildConversion(ctx context.Context, all bool, ids []uint64, progress accountapp.BatchProgressObserver, syncProgress func(completed, total int), skipInitialSync bool) (accountapp.BuildConversionResult, accountsyncapp.Result, error) {
+	// skip 时不挂同步流水线，但仍用父 ctx 做转换，避免误 cancel。
+	var pipeline *accountSyncPipeline
+	workCtx := ctx
+	var observe accountapp.ImportedAccountObserver
+	if !skipInitialSync {
+		pipeline = h.startSyncPipeline(ctx, syncProgress)
+		workCtx = pipeline.ctx
+		observe = pipeline.Observe
+	}
 	var (
 		result accountapp.BuildConversionResult
 		err    error
 	)
 	if all {
-		result, err = h.service.ConvertAllWebAccountsToBuildWithProgress(pipeline.ctx, pipeline.Observe, progress)
+		result, err = h.service.ConvertAllWebAccountsToBuildWithProgress(workCtx, observe, progress)
 	} else {
-		result, err = h.service.ConvertWebAccountsToBuildWithProgress(pipeline.ctx, ids, pipeline.Observe, progress)
+		result, err = h.service.ConvertWebAccountsToBuildWithProgress(workCtx, ids, observe, progress)
 	}
-	syncResult := pipeline.Finish(err != nil)
+	var syncResult accountsyncapp.Result
+	if pipeline != nil {
+		syncResult = pipeline.Finish(err != nil)
+	}
 	return result, syncResult, err
 }
 
-func (h *Handler) streamWebToBuildConversion(c *gin.Context, all bool, ids []uint64) {
+func (h *Handler) streamWebToBuildConversion(c *gin.Context, all bool, ids []uint64, skipInitialSync bool) {
 	stream := newAccountEventStream(c)
 	defer stream.Close()
 	var total atomic.Int64
-	result, syncResult, err := h.runWebToBuildConversion(c.Request.Context(), all, ids, stream.PhaseProgressObserver("converting", &total), stream.SyncProgressObserver())
+	result, syncResult, err := h.runWebToBuildConversion(
+		c.Request.Context(), all, ids,
+		stream.PhaseProgressObserver("converting", &total),
+		stream.SyncProgressObserver(),
+		skipInitialSync,
+	)
 	if err != nil {
 		stream.WriteError("accountConversionFailed", "Grok Web 账号转换失败")
 		return
 	}
-	_ = stream.Write("complete", newBuildConversionResponse(result, syncResult))
+	resp := newBuildConversionResponse(result, syncResult)
+	resp.SyncSkipped = skipInitialSync
+	_ = stream.Write("complete", resp)
 }
 
 func newBuildConversionResponse(result accountapp.BuildConversionResult, syncResult accountsyncapp.Result) buildConversionResponse {
@@ -530,6 +576,38 @@ func newBuildConversionResponse(result accountapp.BuildConversionResult, syncRes
 		Created: result.Created, Linked: result.Linked, Skipped: result.Skipped, Failed: result.Failed,
 		Synced: syncResult.Succeeded, SyncFailed: syncResult.Failed,
 	}
+}
+
+// parseBoolish 识别 1/true/yes/on（大小写不敏感）。
+func parseBoolish(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on", "y":
+		return true
+	default:
+		return false
+	}
+}
+
+// importWantsSkipInitialSync：multipart 字段或 query 均可指定。
+// 默认 false 保持旧行为；一步 SSO→Build 默认 true（灌号优先）。
+func importWantsSkipInitialSync(c *gin.Context, defaultSkip bool) bool {
+	if parseBoolish(c.Query("skip_initial_sync")) || parseBoolish(c.Query("skipInitialSync")) {
+		return true
+	}
+	if parseBoolish(c.Query("sync")) {
+		// sync=1 显式要求同步
+		return false
+	}
+	if v := c.PostForm("skip_initial_sync"); v != "" {
+		return parseBoolish(v)
+	}
+	if v := c.PostForm("skipInitialSync"); v != "" {
+		return parseBoolish(v)
+	}
+	if v := c.PostForm("sync"); v != "" {
+		return !parseBoolish(v)
+	}
+	return defaultSkip
 }
 
 func prepareAccountEventStream(c *gin.Context) {
@@ -643,7 +721,9 @@ func writeAccountEvent(c *gin.Context, event string, value any) error {
 	return (&accountEventStream{context: c}).Write(event, value)
 }
 
-func (h *Handler) importFile(c *gin.Context, web bool) {
+// importFile：web=false 导 Build JSON；web=true 且 toBuild=false 导 Web SSO；
+// web=true 且 toBuild=true 走 SSO→Build 一步路径（pool 风格）。
+func (h *Handler) importFile(c *gin.Context, web bool, toBuild bool) {
 	fileDescription := "账号凭据 JSON"
 	if web {
 		fileDescription = "Grok Web JSON 或 SSO 文本"
@@ -652,23 +732,69 @@ func (h *Handler) importFile(c *gin.Context, web bool) {
 	if !ok {
 		return
 	}
+	// 一步 SSO→Build 默认跳过初始 sync；普通导入默认仍同步（兼容旧前端）。
+	// 可用 skip_initial_sync=1 / sync=0 覆盖。
+	skipInitialSync := importWantsSkipInitialSync(c, toBuild)
+
 	stream := newAccountEventStream(c)
 	defer stream.Close()
 	var total atomic.Int64
-	pipeline := h.startSyncPipeline(c.Request.Context(), stream.SyncProgressObserver())
+
+	workCtx := c.Request.Context()
+	var pipeline *accountSyncPipeline
+	var observe accountapp.ImportedAccountObserver
+	if !skipInitialSync {
+		pipeline = h.startSyncPipeline(c.Request.Context(), stream.SyncProgressObserver())
+		workCtx = pipeline.ctx
+		observe = pipeline.Observe
+	}
+
+	if toBuild {
+		result, err := h.service.ImportSSOToBuildDocumentsWithProgress(
+			workCtx, documents, observe, stream.PhaseProgressObserver("converting", &total),
+		)
+		var syncResult accountsyncapp.Result
+		if pipeline != nil {
+			syncResult = pipeline.Finish(err != nil)
+		}
+		if err != nil {
+			stream.WriteError("authImportFailed", "SSO→Build 导入失败")
+			return
+		}
+		failures := make([]accountImportFailureItem, 0, len(result.Failures))
+		for _, item := range result.Failures {
+			failures = append(failures, accountImportFailureItem{Index: item.Index, Source: item.Source, Message: item.Message})
+		}
+		_ = stream.Write("complete", accountImportResponse{
+			Created: result.Created, Updated: result.Updated,
+			Failed: result.Failed, Skipped: result.Skipped,
+			Synced: syncResult.Succeeded, SyncFailed: syncResult.Failed,
+			SyncSkipped: skipInitialSync, Failures: failures,
+		})
+		return
+	}
+
 	var result accountapp.ImportResult
 	var err error
+	phase := "importing"
 	if web {
-		result, err = h.service.ImportWebCredentialDocumentsWithProgress(pipeline.ctx, documents, pipeline.Observe, stream.PhaseProgressObserver("importing", &total))
+		result, err = h.service.ImportWebCredentialDocumentsWithProgress(workCtx, documents, observe, stream.PhaseProgressObserver(phase, &total))
 	} else {
-		result, err = h.service.ImportCredentialDocumentsWithProgress(pipeline.ctx, documents, pipeline.Observe, stream.PhaseProgressObserver("importing", &total))
+		result, err = h.service.ImportCredentialDocumentsWithProgress(workCtx, documents, observe, stream.PhaseProgressObserver(phase, &total))
 	}
-	syncResult := pipeline.Finish(err != nil)
+	var syncResult accountsyncapp.Result
+	if pipeline != nil {
+		syncResult = pipeline.Finish(err != nil)
+	}
 	if err != nil {
 		stream.WriteError("authImportFailed", "导入账号失败")
 		return
 	}
-	_ = stream.Write("complete", accountImportResponse{Created: result.Created, Updated: result.Updated, Synced: syncResult.Succeeded, SyncFailed: syncResult.Failed})
+	_ = stream.Write("complete", accountImportResponse{
+		Created: result.Created, Updated: result.Updated,
+		Synced: syncResult.Succeeded, SyncFailed: syncResult.Failed,
+		SyncSkipped: skipInitialSync,
+	})
 }
 
 func readAccountImportDocuments(c *gin.Context, fileDescription string) ([][]byte, bool) {
